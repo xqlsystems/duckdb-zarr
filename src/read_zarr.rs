@@ -1087,7 +1087,12 @@ fn fill_chunk_slice(
             && index_masks.iter().all(Option::is_none)
             && chunk_shape == zarrs_shape
         {
-            let unit = chunk_values.get(&col_def.name).unwrap();
+            let unit = chunk_values.get(&col_def.name).unwrap_or_else(|| {
+                unreachable!(
+                    "projected data variable '{}' missing from chunk_values",
+                    col_def.name
+                )
+            });
             if unit.padded && unit.values.as_fixed().is_some() && unit.values.as_masked().is_none()
             {
                 for (out_i, &flat_row) in selected.iter().enumerate() {
