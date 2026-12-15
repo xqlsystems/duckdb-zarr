@@ -1088,9 +1088,11 @@ fn fill_chunk_slice(
             && chunk_shape == zarrs_shape
         {
             let unit = chunk_values.get(&col_def.name).unwrap();
-            if unit.padded && unit.values.as_fixed().is_some() && unit.values.as_masked().is_none() {
+            if unit.padded && unit.values.as_fixed().is_some() && unit.values.as_masked().is_none()
+            {
                 for (out_i, &flat_row) in selected.iter().enumerate() {
-                    unit.values.write_element(&mut vector, flat_row, vector_base + out_i);
+                    unit.values
+                        .write_element(&mut vector, flat_row, vector_base + out_i);
                 }
                 continue;
             }
