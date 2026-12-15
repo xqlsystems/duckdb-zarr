@@ -21,7 +21,7 @@ use crate::zarr_reader::types::{
 };
 
 // ---------------------------------------------------------------------------
-// BindData — shared, immutable, produced once per query.
+// BindData — immutable scan plan and handles.
 // ---------------------------------------------------------------------------
 
 /// Decoded major ranges of sparse matrices, by (variable, range start), with
@@ -89,7 +89,9 @@ impl ReadZarrBind {
 
 // SAFETY: All fields are Send+Sync. Scan progress and decoded range use counts
 // live in ReadZarrInit, not in this bound plan.
-// DuckDB calls bind once; the resulting data is read-only during scan.
+// Each bind invocation constructs a plan. Init and scan borrow that plan;
+// every init invocation creates its own execution state, shared only by the
+// scan callbacks using that init object. This does not depend on bind count.
 unsafe impl Send for ReadZarrBind {}
 unsafe impl Sync for ReadZarrBind {}
 
@@ -112,6 +114,29 @@ pub struct ReadZarrInit {
     /// range, and the entry is dropped after the last one.
     sparse_ranges: Mutex<RangeCache>,
     pub inner: Mutex<LocalState>,
+}
+
+impl ReadZarrInit {
+    fn new(projected_cols: HashMap<usize, usize>, projected_vars: Vec<bool>) -> Self {
+        Self {
+            projected_cols,
+            projected_vars,
+            next_unit: AtomicUsize::new(0),
+            sparse_ranges: Mutex::new(HashMap::new()),
+            inner: Mutex::new(LocalState {
+                current_unit_idx: usize::MAX,
+                current_chunk_values: HashMap::new(),
+                current_sparse: SparseBlock::default(),
+                row_cursor: 0,
+                chunk_rows: 0,
+                done: false,
+            }),
+        }
+    }
+
+    fn claim_next_work_unit(&self) -> usize {
+        self.next_unit.fetch_add(1, Ordering::Relaxed)
+    }
 }
 
 pub struct LocalState {
@@ -319,20 +344,7 @@ impl VTab for ReadZarrVTab {
             .filter(|(_, c)| !c.is_coord)
             .map(|(i, _)| projected_cols.contains_key(&i))
             .collect();
-        Ok(ReadZarrInit {
-            projected_cols,
-            projected_vars,
-            next_unit: AtomicUsize::new(0),
-            sparse_ranges: Mutex::new(HashMap::new()),
-            inner: Mutex::new(LocalState {
-                current_unit_idx: usize::MAX,
-                current_chunk_values: HashMap::new(),
-                current_sparse: SparseBlock::default(),
-                row_cursor: 0,
-                chunk_rows: 0,
-                done: false,
-            }),
-        })
+        Ok(ReadZarrInit::new(projected_cols, projected_vars))
     }
 
     fn func(
@@ -355,8 +367,8 @@ impl VTab for ReadZarrVTab {
         while rows_written < vector_size {
             // If we've exhausted the current chunk, move to the next work unit.
             if state.row_cursor >= state.chunk_rows {
-                // Claim the next work unit atomically (supports parallel morsel theft).
-                let unit_idx = init.next_unit.fetch_add(1, Ordering::Relaxed);
+                // Claim the next unit while holding the execution-state mutex.
+                let unit_idx = init.claim_next_work_unit();
                 if unit_idx >= bind.n_units() {
                     state.done = true;
                     break;
@@ -1213,4 +1225,107 @@ fn fill_sparse_rows(
         }
     }
     (consumed, selected.len())
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod execution_state_tests {
+    use super::*;
+    use crate::zarr_reader::types::SparseMatrix;
+    use zarrs::array::ArrayBuilder;
+    use zarrs::storage::store::MemoryStore;
+
+    fn bound_plan() -> ReadZarrBind {
+        ReadZarrBind {
+            table_shape: vec![2, 3],
+            table_chunk_shape: vec![1, 1],
+            columns: vec![],
+            coord_arrays: HashMap::new(),
+            arrays: HashMap::new(),
+            masks: HashMap::new(),
+            sparse: HashMap::new(),
+            plan: ScanPlan::StoredEntries {
+                blocks: vec![(0, 1), (1, 2)],
+                major_axis: 0,
+            },
+            index_masks: vec![None, None],
+        }
+    }
+
+    fn new_execution() -> ReadZarrInit {
+        ReadZarrInit::new(HashMap::new(), Vec::new())
+    }
+
+    #[test]
+    fn separate_init_states_claim_work_independently() {
+        let bind = bound_plan();
+        assert_eq!(bind.n_units(), 2);
+        let first = new_execution();
+        let second = new_execution();
+        let claim = |init: &ReadZarrInit| {
+            let _state = init.inner.lock().unwrap();
+            init.claim_next_work_unit()
+        };
+        assert_eq!(claim(&first), 0);
+        assert_eq!(claim(&first), 1);
+        assert_eq!(claim(&second), 0, "a fresh init starts at unit zero");
+        assert_eq!(claim(&second), 1);
+    }
+
+    #[test]
+    fn separate_init_states_do_not_share_sparse_range_use_counts() {
+        let store = Arc::new(MemoryStore::new());
+        for (path, values) in [
+            ("/data", vec![7_i64]),
+            ("/indices", vec![0_i64]),
+            ("/indptr", vec![0_i64, 1, 1]),
+        ] {
+            let len = values.len() as u64;
+            let array = ArrayBuilder::new(
+                vec![len],
+                vec![len],
+                zarrs::array::data_type::int64(),
+                0_i64,
+            )
+            .build(store.clone(), path)
+            .unwrap();
+            array.store_metadata().unwrap();
+            array.store_chunk(&[0], values).unwrap();
+        }
+        let matrix = SparseMatrix {
+            major_axis: 0,
+            data: "data".to_string(),
+            indices: "indices".to_string(),
+            indptr: "indptr".to_string(),
+            shape: vec![2, 3],
+        };
+        let store: ZarrStore = store;
+        let input = SparseInput::open(&store, "s", &matrix).unwrap();
+        let mut bind = bound_plan();
+        bind.plan = ScanPlan::Cells(CellScan {
+            work_units: (0..3)
+                .map(|column| WorkUnit {
+                    chunk_indices: vec![0, column],
+                })
+                .collect(),
+            subset_reads: HashSet::new(),
+            cached_major_axis: 0,
+            cached_range_uses: 3,
+        });
+        let ScanPlan::Cells(cells) = &bind.plan else {
+            unreachable!();
+        };
+        let first = new_execution();
+        let second = new_execution();
+        let get = |init: &ReadZarrInit| {
+            let _state = init.inner.lock().unwrap();
+            sparse_range(&bind, init, cells, "s", &input, &[0, 0]).unwrap()
+        };
+        let first_range = get(&first);
+        let second_range = get(&second);
+        assert!(!Arc::ptr_eq(&first_range, &second_range));
+        assert!(Arc::ptr_eq(&first_range, &get(&first)));
+        assert!(Arc::ptr_eq(&first_range, &get(&first)));
+        assert!(!Arc::ptr_eq(&first_range, &get(&first)));
+        assert!(Arc::ptr_eq(&second_range, &get(&second)));
+    }
 }
