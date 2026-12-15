@@ -146,3 +146,56 @@ def test_numeric_bounds_reject_anndata_names(tmp_path, extension_path, storage):
                 "SELECT * FROM read_zarr(?, table_name := 'obs_var', "
                 "bounds := [['obs', '0', '99']])", [str(store)],
             ).fetchall()
+
+
+@pytest.mark.parametrize("ragged", [False, True])
+@pytest.mark.parametrize("threads", [1, 4])
+def test_dense_value_fast_path_and_bounds_fallback(tmp_path, extension_path, ragged, threads):
+    """Check exact value indexing through vector boundaries and clipped chunks."""
+    import zarr
+
+    shape = (3, 67, 69) if ragged else (4, 64, 64)
+    dims = ("t", "y", "x")
+    axes = (
+        np.arange(shape[0], dtype=np.int32),
+        np.arange(shape[1] - 1, -1, -1, dtype=np.int32),
+        np.arange(shape[2], dtype=np.int32),
+    )
+    value = (np.arange(np.prod(shape)).reshape(shape) % 73).astype(np.int16)
+    aux = value.astype(np.float32) * np.float32(0.125)
+    store = tmp_path / "dense_scan.zarr"
+    group = zarr.open_group(store, mode="w", zarr_format=3)
+    for dim, axis in zip(dims, axes):
+        group.create_array(dim, data=axis, chunks=axis.shape,
+                           dimension_names=(dim,), compressors=None)
+    for name, data in (("value", value), ("aux", aux)):
+        group.create_array(name, data=data, chunks=(2, 32, 64),
+                           dimension_names=dims, compressors=None)
+    zarr.consolidate_metadata(store)
+    expected = [
+        (int(t), int(y), int(x), int(value[i, j, k]), float(aux[i, j, k]))
+        for i, t in enumerate(axes[0])
+        for j, y in enumerate(axes[1])
+        for k, x in enumerate(axes[2])
+    ]
+    source = "read_zarr(?, dims := ['t','y','x'])"
+    with duckdb.connect(config={"allow_unsigned_extensions": True}) as con:
+        con.load_extension(str(extension_path))
+        con.execute(f"SET threads = {threads}")
+        result = con.execute(
+            f"SELECT t,y,x,value,aux FROM {source} ORDER BY t,y DESC,x", [str(store)]
+        )
+        assert [str(col[1]) for col in result.description] == [
+            "INTEGER", "INTEGER", "INTEGER", "SMALLINT", "FLOAT"
+        ]
+        assert result.fetchall() == expected
+        assert con.execute(
+            f"SELECT SUM(value), SUM(aux), COUNT(*) FROM {source}", [str(store)]
+        ).fetchone() == (int(value.sum()), float(aux.sum(dtype=np.float64)), value.size)
+        bounds = [["t", "1", "2"], ["y", "7", "40"], ["x", "9", "65"]]
+        kept = [row for row in expected
+                if 1 <= row[0] <= 2 and 7 <= row[1] <= 40 and 9 <= row[2] <= 65]
+        assert con.execute(
+            "SELECT t,y,x,value,aux FROM read_zarr(?, dims := ['t','y','x'], "
+            "bounds := ?) ORDER BY t,y DESC,x", [str(store), bounds]
+        ).fetchall() == kept
