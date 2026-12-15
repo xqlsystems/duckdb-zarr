@@ -42,7 +42,6 @@ pub struct ReadZarrBind {
     pub plan: ScanPlan,
     /// Per dimension: indices that survive bounds= (None means unrestricted).
     pub index_masks: Vec<Option<Vec<bool>>>,
-    pub next_unit: AtomicUsize,
 }
 
 /// How a table's rows are produced. A table's rows are the cells its
@@ -67,12 +66,6 @@ pub struct CellScan {
     /// Data variables whose chunk shape differs from the table's plan grid.
     /// They are read as an array subset per work unit instead of one chunk.
     pub subset_reads: HashSet<String>,
-    /// For sparse matrices in the table: decoded ranges of a matrix's major
-    /// axis, shared by the work units across each range so that its entries
-    /// are read once, not once per chunk of the minor axis. Keyed by variable
-    /// and range start; the count is how many work units have yet to use the
-    /// range, and the entry is dropped after the last one.
-    pub sparse_ranges: Mutex<RangeCache>,
     /// The outer axis of the work-unit order. Only matrices with this major
     /// axis use `sparse_ranges`.
     pub cached_major_axis: usize,
@@ -94,22 +87,30 @@ impl ReadZarrBind {
     }
 }
 
-// SAFETY: All fields are Send+Sync: AtomicUsize, HashMap with Send values, Vec.
+// SAFETY: All fields are Send+Sync. Scan progress and decoded range use counts
+// live in ReadZarrInit, not in this bound plan.
 // DuckDB calls bind once; the resulting data is read-only during scan.
 unsafe impl Send for ReadZarrBind {}
 unsafe impl Sync for ReadZarrBind {}
 
 // ---------------------------------------------------------------------------
-// InitData — mutable per-thread state.
+// InitData — state owned by a single execution of the bound scan.
 // ---------------------------------------------------------------------------
 
 pub struct ReadZarrInit {
-    /// Maps schema column index → output-vector index (sorted by schema index).
+    /// Maps declared schema column index → output-vector index.
     /// Explicit mapping avoids any assumption about the order DuckDB returns projected indices.
     pub projected_cols: HashMap<usize, usize>,
     /// For each data column, in order, whether it is projected. A sparse table
     /// skips reading the values of the others.
     pub projected_vars: Vec<bool>,
+    next_unit: AtomicUsize,
+    /// For sparse matrices in the table: decoded ranges of a matrix's major
+    /// axis, shared by the work units across each range so that its entries
+    /// are read once, not once per chunk of the minor axis. Keyed by variable
+    /// and range start; the count is how many work units have yet to use the
+    /// range, and the entry is dropped after the last one.
+    sparse_ranges: Mutex<RangeCache>,
     pub inner: Mutex<LocalState>,
 }
 
@@ -128,7 +129,7 @@ pub struct LocalState {
 }
 
 // SAFETY: projected_cols is written once at init and read-only thereafter.
-// inner is a Mutex<LocalState>, so concurrent access is synchronized.
+// The work-unit cursor is atomic, and other mutable fields are protected by mutexes.
 unsafe impl Send for ReadZarrInit {}
 unsafe impl Sync for ReadZarrInit {}
 
@@ -321,6 +322,8 @@ impl VTab for ReadZarrVTab {
         Ok(ReadZarrInit {
             projected_cols,
             projected_vars,
+            next_unit: AtomicUsize::new(0),
+            sparse_ranges: Mutex::new(HashMap::new()),
             inner: Mutex::new(LocalState {
                 current_unit_idx: usize::MAX,
                 current_chunk_values: HashMap::new(),
@@ -353,7 +356,7 @@ impl VTab for ReadZarrVTab {
             // If we've exhausted the current chunk, move to the next work unit.
             if state.row_cursor >= state.chunk_rows {
                 // Claim the next work unit atomically (supports parallel morsel theft).
-                let unit_idx = bind.next_unit.fetch_add(1, Ordering::Relaxed);
+                let unit_idx = init.next_unit.fetch_add(1, Ordering::Relaxed);
                 if unit_idx >= bind.n_units() {
                     state.done = true;
                     break;
@@ -375,7 +378,7 @@ impl VTab for ReadZarrVTab {
                 };
                 let wu = &cells.work_units[unit_idx];
                 // Decode chunk for each data variable.
-                let chunk_values = decode_work_unit(bind, cells, wu, projected)?;
+                let chunk_values = decode_work_unit(bind, init, cells, wu, projected)?;
                 let chunk_rows = compute_chunk_rows(wu, &bind.table_shape, &bind.table_chunk_shape);
                 state.current_unit_idx = unit_idx;
                 state.current_chunk_values = chunk_values;
@@ -767,7 +770,6 @@ fn finish_bind(
         sparse,
         plan,
         index_masks,
-        next_unit: AtomicUsize::new(0),
     })
 }
 
@@ -801,7 +803,6 @@ fn cell_scan(
     CellScan {
         work_units,
         subset_reads,
-        sparse_ranges: Mutex::new(HashMap::new()),
         cached_major_axis,
         cached_range_uses: chunks_per_dim
             .get(1 - cached_major_axis)
@@ -847,6 +848,7 @@ const SPARSE_BLOCK_ENTRIES: u64 = 1 << 18;
 
 fn decode_work_unit(
     bind: &ReadZarrBind,
+    init: &ReadZarrInit,
     cells: &CellScan,
     wu: &WorkUnit,
     projected: &HashMap<usize, usize>,
@@ -868,7 +870,7 @@ fn decode_work_unit(
                 .zip(&bind.table_chunk_shape)
                 .map(|(i, c)| i * c)
                 .collect();
-            let range = sparse_range(bind, cells, &col.name, input, &origin)?;
+            let range = sparse_range(bind, init, cells, &col.name, input, &origin)?;
             let bytes = input.dense_chunk(&range, &origin, &bind.table_chunk_shape);
             let values =
                 FixedValues::new(bytes, input.dtype.clone(), col.encoding.clone(), None)
@@ -951,10 +953,11 @@ fn decode_work_unit(
 }
 
 /// The decoded major range of sparse matrix `name` that the dense chunk at
-/// `origin` lies in, from `cells.sparse_ranges` or else read now and kept for
+/// `origin` lies in, from `init.sparse_ranges` or else read now and kept for
 /// the other work units across the same range.
 fn sparse_range(
     bind: &ReadZarrBind,
+    init: &ReadZarrInit,
     cells: &CellScan,
     name: &str,
     input: &SparseInput,
@@ -981,12 +984,12 @@ fn sparse_range(
         }
         Some(range)
     };
-    if let Some(range) = take(&mut cells.sparse_ranges.lock().unwrap()) {
+    if let Some(range) = take(&mut init.sparse_ranges.lock().unwrap()) {
         return Ok(range);
     }
     let range = Arc::new(input.major_range(m0, m1)?);
     if uses > 1 {
-        let mut cache = cells.sparse_ranges.lock().unwrap();
+        let mut cache = init.sparse_ranges.lock().unwrap();
         // Another thread may have read the same range meanwhile.
         if take(&mut cache).is_none() {
             cache.insert(key, (range.clone(), uses - 1));
