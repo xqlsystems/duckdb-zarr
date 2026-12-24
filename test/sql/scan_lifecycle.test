@@ -1,0 +1,23 @@
+# name: test/sql/scan_lifecycle.test
+# description: A prepared READ_ZARR scan starts a fresh execution, including a mixed dense/CSC table.
+# group: [zarr]
+
+require zarr
+
+statement ok
+PREPARE zarr_repeat AS
+SELECT COUNT(*), SUM(corr_csc)
+FROM read_zarr('test/fixtures/anndata/pbmc_like.zarr', group_path := 'varp');
+
+query IR
+EXECUTE zarr_repeat;
+----
+64	480.000000
+
+query IR
+EXECUTE zarr_repeat;
+----
+64	480.000000
+
+statement ok
+DEALLOCATE zarr_repeat;
