@@ -61,6 +61,19 @@ groups the data, and materializes all 2,500 output rows with `fetchall()`.
 After timing, every coordinate and grouped mean is checked against NumPy.
 The benchmark fails on wrong results regardless of its speed.
 
+A second case, `test_mean_of_data_variable`, uses the same store, thread
+count and rounds but projects only the data variable:
+
+```sql
+SELECT AVG(temperature) AS mean_temperature
+FROM read_zarr(?);
+```
+
+It has no coordinate columns, grouping or sorting, so most of its time is
+the dense value read path. The first case is dominated by coordinate columns
+and aggregation. The mean is checked against NumPy. Each case is its own
+history series; changing one does not change the other.
+
 Store creation, connection setup, extension loading, metadata capture and
 NumPy checks are outside the timed region. There is one warm-up round and
 ten measured rounds, each with one query. The same store and connection

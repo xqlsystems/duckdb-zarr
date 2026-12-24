@@ -14,6 +14,8 @@ import xarray as xr
 
 pytestmark = pytest.mark.benchmark
 ROOT = Path(__file__).resolve().parent.parent
+# Freeze the workload before collecting history, including across machines.
+EXPECTED_VALUES_HASH = "88df6a125832d307bd56087bb38804f855ffe93da6d2ca4ade2fbac57317a216"
 
 
 def provenance(extension_path, store, values):
@@ -98,8 +100,34 @@ def test_groupby_mean_over_time(benchmark, grid_store, extension_path):
     assert benchmark.extra_info["dataset"]["shape"] == list(values.shape)
     assert benchmark.extra_info["threads"] == 1
     assert len(benchmark.extra_info["extension_sha256"]) == 64
-    # Freeze the workload before collecting history, including across machines.
-    expected_values_hash = "88df6a125832d307bd56087bb38804f855ffe93da6d2ca4ade2fbac57317a216"
     actual_values_hash = hashlib.sha256(values.astype("<f8", copy=False).tobytes()).hexdigest()
-    assert actual_values_hash == expected_values_hash
-    assert benchmark.extra_info["dataset"]["values_sha256"] == expected_values_hash
+    assert actual_values_hash == EXPECTED_VALUES_HASH
+    assert benchmark.extra_info["dataset"]["values_sha256"] == EXPECTED_VALUES_HASH
+
+
+def test_mean_of_data_variable(benchmark, grid_store, extension_path):
+    """Time a scan that projects only the data variable, with no coordinate columns."""
+    store, values = grid_store
+    with duckdb.connect(config={"allow_unsigned_extensions": True}) as con:
+        con.load_extension(str(extension_path))
+        con.execute("SET threads = 1")
+        benchmark.extra_info.update(provenance(extension_path, store, values))
+        benchmark.extra_info["threads"] = con.execute("SELECT current_setting('threads')").fetchone()[0]
+
+        def run():
+            """Bind and execute the same query, returning the single mean."""
+            return con.execute(
+                "SELECT AVG(temperature) AS mean_temperature FROM read_zarr(?)",
+                [str(store)],
+            ).fetchall()
+
+        result = benchmark.pedantic(run, rounds=10, iterations=1, warmup_rounds=1)
+
+    assert len(result) == 1
+    np.testing.assert_allclose(result[0][0], values.mean(), rtol=1e-12, atol=1e-12)
+    assert benchmark.extra_info["dataset"]["shape"] == list(values.shape)
+    assert benchmark.extra_info["threads"] == 1
+    assert len(benchmark.extra_info["extension_sha256"]) == 64
+    actual_values_hash = hashlib.sha256(values.astype("<f8", copy=False).tobytes()).hexdigest()
+    assert actual_values_hash == EXPECTED_VALUES_HASH
+    assert benchmark.extra_info["dataset"]["values_sha256"] == EXPECTED_VALUES_HASH
