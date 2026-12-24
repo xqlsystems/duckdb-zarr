@@ -1083,6 +1083,25 @@ fn fill_chunk_slice(
         };
 
         let mut vector = output.flat_vector(out_vec_idx);
+        if col_def.dim_idx.is_none()
+            && index_masks.iter().all(Option::is_none)
+            && chunk_shape == zarrs_shape
+        {
+            let unit = chunk_values.get(&col_def.name).unwrap_or_else(|| {
+                unreachable!(
+                    "projected data variable '{}' missing from chunk_values",
+                    col_def.name
+                )
+            });
+            if unit.padded && unit.values.as_fixed().is_some() && unit.values.as_masked().is_none()
+            {
+                for (out_i, &flat_row) in selected.iter().enumerate() {
+                    unit.values
+                        .write_element(&mut vector, flat_row, vector_base + out_i);
+                }
+                continue;
+            }
+        }
 
         for (out_i, &flat_row) in selected.iter().enumerate() {
             let dst = vector_base + out_i;
