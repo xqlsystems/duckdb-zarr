@@ -830,6 +830,105 @@ fn unit_region(wu: &WorkUnit, shape: &[u64], chunk_shape: &[u64]) -> ArraySubset
     ArraySubset::new_with_ranges(&ranges)
 }
 
+/// The part of `region` that `bounds=` can keep rows in: on each bounded axis,
+/// from the first kept index to the last. `None` when that is all of `region`.
+///
+/// A work unit is one chunk of the plan grid, and for a sharded array that is a
+/// whole shard. Reading only this part lets zarrs fetch the shard index and the
+/// inner chunks the part touches, in place of the whole shard.
+fn kept_region(region: &ArraySubset, index_masks: &[Option<Vec<bool>>]) -> Option<ArraySubset> {
+    let (start, shape) = (region.start(), region.shape());
+    let mut narrowed = false;
+    let ranges: Vec<std::ops::Range<u64>> = (0..start.len())
+        .map(|k| {
+            let (lo, hi) = (start[k], start[k] + shape[k]);
+            let Some(mask) = index_masks.get(k).and_then(|m| m.as_ref()) else {
+                return lo..hi;
+            };
+            let span = &mask[lo as usize..hi as usize];
+            match (span.iter().position(|&b| b), span.iter().rposition(|&b| b)) {
+                (Some(first), Some(last)) => {
+                    narrowed |= first > 0 || last + 1 < span.len();
+                    (lo + first as u64)..(lo + last as u64 + 1)
+                }
+                _ => lo..hi,
+            }
+        })
+        .collect();
+    narrowed.then(|| ArraySubset::new_with_ranges(&ranges))
+}
+
+/// The fixed-width values of `arr` for work unit `wu`.
+///
+/// With `clip`, only that part of `region` is read, and the result is laid out
+/// over `region` with zeros elsewhere. Rows outside `clip` are never emitted
+/// (their index is not kept), so their values are not looked at. Without
+/// `clip`, the whole chunk (`padded`) or the whole `region` is read.
+fn read_fixed(
+    arr: &ZarrArray,
+    wu: &WorkUnit,
+    region: &ArraySubset,
+    clip: Option<&ArraySubset>,
+    padded: bool,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    type Bytes = zarrs::array::ArrayBytes<'static>;
+    let Some(clip) = clip else {
+        // ArrayBytes<'static>: zarrs convention for requesting owned decoded bytes.
+        let raw = if padded {
+            arr.retrieve_chunk::<Bytes>(&wu.chunk_indices)?
+        } else {
+            arr.retrieve_array_subset::<Bytes>(region)?
+        };
+        return Ok(raw
+            .into_fixed()
+            .map_err(|_| "not a fixed-width array")?
+            .into_owned());
+    };
+    let src = arr
+        .retrieve_array_subset::<Bytes>(clip)?
+        .into_fixed()
+        .map_err(|_| "not a fixed-width array")?
+        .into_owned();
+    let dims = |s: &ArraySubset| s.shape().iter().map(|&n| n as usize).collect::<Vec<_>>();
+    let (outer, inner) = (dims(region), dims(clip));
+    let cells: usize = inner.iter().product();
+    let nd = outer.len();
+    if cells == 0 || nd == 0 {
+        return Ok(src);
+    }
+    let width = src.len() / cells;
+    let offset: Vec<usize> = clip
+        .start()
+        .iter()
+        .zip(region.start())
+        .map(|(c, r)| (c - r) as usize)
+        .collect();
+    // Elements per step along each axis of `region` (C order).
+    let mut stride = vec![1usize; nd];
+    for k in (0..nd - 1).rev() {
+        stride[k] = stride[k + 1] * outer[k + 1];
+    }
+    let mut out = vec![0u8; outer.iter().product::<usize>() * width];
+    // Copy one run along the last axis for every index of the leading axes.
+    let run = inner[nd - 1] * width;
+    let mut index = vec![0usize; nd - 1];
+    for row in 0..cells / inner[nd - 1] {
+        let at: usize = offset[nd - 1]
+            + (0..nd - 1)
+                .map(|k| (offset[k] + index[k]) * stride[k])
+                .sum::<usize>();
+        out[at * width..at * width + run].copy_from_slice(&src[row * run..(row + 1) * run]);
+        for k in (0..nd - 1).rev() {
+            index[k] += 1;
+            if index[k] < inner[k] {
+                break;
+            }
+            index[k] = 0;
+        }
+    }
+    Ok(out)
+}
+
 /// The sparse matrices of a sparse table, in data-column order.
 fn sparse_inputs<'a>(
     columns: &[ColumnDef],
@@ -853,6 +952,7 @@ fn decode_work_unit(
 ) -> Result<HashMap<String, UnitValues>, Box<dyn std::error::Error>> {
     let mut chunk_values = HashMap::new();
     let region = unit_region(wu, &bind.table_shape, &bind.table_chunk_shape);
+    let clip = kept_region(&region, &bind.index_masks);
 
     for (col_idx, col) in bind.columns.iter().enumerate() {
         if col.is_coord {
@@ -891,7 +991,16 @@ fn decode_work_unit(
         // An array chunked like the plan reads one chunk. An array chunked
         // differently reads the work unit's region, which may span several of
         // its chunks or part of one (decision 6).
-        let padded = !cells.subset_reads.contains(&col.name);
+        let mut padded = !cells.subset_reads.contains(&col.name);
+        // With bounds, only the kept part of the unit is read (see `kept_region`).
+        let clip = if col.on_disk_dtype == ZarrDtype::String {
+            None
+        } else {
+            clip.as_ref()
+        };
+        if clip.is_some() {
+            padded = false;
+        }
         let data: SharedColumnValues = if col.on_disk_dtype == ZarrDtype::String {
             // Both calls fill missing (implicit) chunks with the dtype's
             // fill_value automatically, same as the fixed-width path below.
@@ -902,16 +1011,8 @@ fn decode_work_unit(
             };
             Arc::new(StringValues { strings })
         } else {
-            // ArrayBytes<'static>: zarrs convention for requesting owned decoded bytes.
-            let raw = if padded {
-                arr.retrieve_chunk::<zarrs::array::ArrayBytes<'static>>(&wu.chunk_indices)?
-            } else {
-                arr.retrieve_array_subset::<zarrs::array::ArrayBytes<'static>>(&region)?
-            };
-            let bytes: Vec<u8> = raw
-                .into_fixed()
-                .map_err(|_| format!("variable-length dtype not supported for '{}'", col.name))?
-                .into_owned();
+            let bytes: Vec<u8> = read_fixed(arr, wu, &region, clip, padded)
+                .map_err(|e| format!("'{}': {e}", col.name))?;
             Arc::new(
                 FixedValues::new(
                     bytes,
@@ -925,15 +1026,8 @@ fn decode_work_unit(
         // A nullable variable's mask marks missing values.
         let data = match bind.masks.get(&col.name) {
             Some(mask) => {
-                let raw = if padded {
-                    mask.retrieve_chunk::<zarrs::array::ArrayBytes<'static>>(&wu.chunk_indices)?
-                } else {
-                    mask.retrieve_array_subset::<zarrs::array::ArrayBytes<'static>>(&region)?
-                };
-                let mask = raw
-                    .into_fixed()
-                    .map_err(|_| format!("mask of '{}' is not a bool array", col.name))?
-                    .into_owned();
+                let mask = read_fixed(mask, wu, &region, clip, padded)
+                    .map_err(|e| format!("mask of '{}': {e}", col.name))?;
                 Arc::new(MaskedValues { values: data, mask }) as SharedColumnValues
             }
             None => data,

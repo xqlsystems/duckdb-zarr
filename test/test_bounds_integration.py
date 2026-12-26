@@ -56,6 +56,50 @@ def test_bounds_on_nested_table_with_ragged_mismatched_chunks(
         ).fetchone() == (0,)
 
 
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        [["t", "1", "1"], ["y", "5", "30"], ["x", "10", "20"]],
+        [["y", "33", "36"]],
+        [["t", "2", None], ["x", None, "0"]],
+        [["x", "31", "32"]],
+    ],
+    ids=["box", "one-axis", "open-ended", "across-shards"],
+)
+def test_bounds_inside_a_shard(tmp_path, extension_path, threads, bounds):
+    # A shard is one plan chunk with many inner chunks. Bounds that keep part of
+    # it read that part only, and the rows must match a read of the whole shard.
+    t = np.arange(3, dtype=np.int64)
+    y = np.arange(40, dtype=np.int64)[::-1]
+    x = np.arange(48, dtype=np.int64)
+    v = (
+        t[:, None, None] * 10_000 + y[None, :, None] * 100 + x[None, None, :]
+    ).astype(np.uint16)
+    store = tmp_path / "sharded.zarr"
+    xr.Dataset(
+        {"v": (("t", "y", "x"), v)}, coords={"t": t, "y": y, "x": x},
+    ).to_zarr(
+        store, zarr_format=3, consolidated=False,
+        encoding={"v": {"chunks": (1, 8, 8), "shards": (1, 32, 32)}},
+    )
+    kept = {"t": t, "y": y, "x": x}
+    for dim, lo, hi in bounds:
+        c = kept[dim]
+        kept[dim] = c[(c >= int(lo or c.min())) & (c <= int(hi or c.max()))]
+    expected = sorted(
+        (int(i), int(j), int(k), int(i * 10_000 + j * 100 + k))
+        for i in kept["t"] for j in kept["y"] for k in kept["x"]
+    )
+    with duckdb.connect(config={"allow_unsigned_extensions": True}) as con:
+        con.load_extension(str(extension_path))
+        con.execute(f"SET threads = {threads}")
+        assert con.execute(
+            "SELECT t, y, x, v FROM read_zarr(?, bounds := ?) ORDER BY t, y, x",
+            [str(store), bounds],
+        ).fetchall() == expected
+
+
 @pytest.mark.parametrize("zarr_format", [2, 3], ids=["zarr-v2", "zarr-v3"])
 def test_numeric_bounds_reject_string_coordinates(tmp_path, extension_path, zarr_format):
     store = tmp_path / "strings.zarr"
